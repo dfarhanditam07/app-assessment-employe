@@ -1,33 +1,50 @@
 import { NextApiRequest, NextApiResponse } from 'next';
-import jwt from 'jsonwebtoken';
+import { RowDataPacket } from 'mysql2/promise';
+import { getAuthUserFromRequest } from '@/lib/auth';
+import { query } from '@/lib/mysql';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key';
+interface UserRow extends RowDataPacket {
+  id: number;
+  nik: string;
+  nama: string;
+  role: 'admin' | 'user';
+  unit_kerja: string;
+  jabatan: string;
+  email: string;
+  is_active: number;
+}
 
-export default function handler(req: NextApiRequest, res: NextApiResponse) {
+export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
     return res.status(405).json({ message: 'Method Not Allowed' });
   }
 
-  try {
-    const token = req.cookies.token;
-
-    if (!token) {
-      return res.status(401).json({ message: 'Tidak ada sesi login' });
-    }
-
-    const decoded = jwt.verify(token, JWT_SECRET) as {
-      nik: string;
-      nama: string;
-      role: string;
-    };
-
-    if (!decoded.nik || !decoded.nama || !decoded.role) {
-      return res.status(401).json({ message: 'Data token tidak lengkap' });
-    }
-
-    return res.status(200).json(decoded);
-  } catch (error) {
-    console.error('Auth check error:', error);
-    return res.status(401).json({ message: 'Token tidak valid atau kedaluwarsa' });
+  const sessionUser = getAuthUserFromRequest(req);
+  if (!sessionUser) {
+    return res.status(401).json({ message: 'Tidak ada sesi login atau token kedaluwarsa' });
   }
+
+  try {
+    const rows = await query<UserRow[]>(
+      'SELECT id, nik, nama, role, unit_kerja, jabatan, email, is_active FROM users WHERE nik = ? LIMIT 1',
+      [sessionUser.nik]
+    );
+
+    if (rows[0]) {
+      const dbUser = rows[0];
+      return res.status(200).json({
+        id: dbUser.id,
+        nik: dbUser.nik,
+        nama: dbUser.nama,
+        role: dbUser.role,
+        unit_kerja: dbUser.unit_kerja || '',
+        jabatan: dbUser.jabatan || '',
+        email: dbUser.email || '',
+      });
+    }
+  } catch (error) {
+    console.warn('Database lookup failed in /api/auth/me, falling back to token:', error);
+  }
+
+  return res.status(200).json(sessionUser);
 }

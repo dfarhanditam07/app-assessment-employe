@@ -1,12 +1,39 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
+const ADMIN_ONLY_PREFIXES = ['/employees', '/audit-logs', '/backup'];
+
+const STAFF_ALLOWED_PREFIXES = [
+  '/dashboard',
+  '/questions',
+  '/exams',
+  '/exam-templates',
+  '/cbt',
+  '/exam-results',
+  '/monitoring',
+  '/result',
+  '/employees',
+  '/audit-logs',
+  '/backup',
+  '/assessment',
+  '/guide',
+  '/settings',
+];
+
+const PARTICIPANT_ALLOWED_PREFIXES = [
+  '/cbt',
+  '/exam-results',
+  '/assessment',
+  '/result',
+  '/guide',
+  '/settings',
+];
+
 export function middleware(request: NextRequest) {
   const token = request.cookies.get('token')?.value;
   const role = request.cookies.get('role')?.value;
   const { pathname } = request.nextUrl;
 
-  // Jika belum login, wajib ke login dulu kecuali sudah di halaman login
   if (!token) {
     if (pathname !== '/login') {
       return NextResponse.redirect(new URL('/login', request.url));
@@ -14,35 +41,49 @@ export function middleware(request: NextRequest) {
     return NextResponse.next();
   }
 
-  // Jika sudah login dan akses halaman login, redirect sesuai role
+  const isStaff = role === 'super_admin' || role === 'admin' || role === 'pengajar';
+  const isAdmin = role === 'super_admin' || role === 'admin';
+
   if (pathname === '/login') {
-    if (role === 'admin') {
+    return NextResponse.redirect(new URL(isStaff ? '/dashboard' : '/', request.url));
+  }
+
+  if (isStaff) {
+    if (!isAdmin && ADMIN_ONLY_PREFIXES.some(prefix => pathname.startsWith(prefix))) {
       return NextResponse.redirect(new URL('/dashboard', request.url));
-    } else if (role === 'user') {
+    }
+    const allowed = STAFF_ALLOWED_PREFIXES.some(prefix => pathname.startsWith(prefix));
+    if (!allowed) {
+      return NextResponse.redirect(new URL('/dashboard', request.url));
+    }
+  } else {
+    const allowed =
+      pathname === '/' || PARTICIPANT_ALLOWED_PREFIXES.some(prefix => pathname.startsWith(prefix));
+    if (!allowed) {
       return NextResponse.redirect(new URL('/', request.url));
     }
   }
 
-  // Role: admin
-  if (role === 'admin') {
-    // Admin hanya boleh akses dashboard dan assessment
-    if (!pathname.startsWith('/dashboard') && !pathname.startsWith('/assessment')) {
-      return NextResponse.redirect(new URL('/dashboard', request.url));
-    }
-  }
-
-  // Role: user
-  if (role === 'user') {
-    // User hanya boleh akses root (halaman utama) dan assessment
-    if (pathname !== '/' && !pathname.startsWith('/assessment')) {
-      return NextResponse.redirect(new URL('/', request.url));
-    }
-  }
-
-  // Default lanjutkan akses
   return NextResponse.next();
 }
 
 export const config = {
-  matcher: ['/', '/login', '/dashboard/:path*', '/assessment/:path*'],
+  matcher: [
+    '/',
+    '/login',
+    '/dashboard/:path*',
+    '/questions/:path*',
+    '/exams/:path*',
+    '/exam-templates/:path*',
+    '/cbt/:path*',
+    '/exam-results/:path*',
+    '/monitoring/:path*',
+    '/employees/:path*',
+    '/audit-logs/:path*',
+    '/backup/:path*',
+    '/assessment/:path*',
+    '/result/:path*',
+    '/guide/:path*',
+    '/settings/:path*',
+  ],
 };

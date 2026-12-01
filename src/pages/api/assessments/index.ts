@@ -1,66 +1,128 @@
 import type { NextApiRequest, NextApiResponse } from 'next';
-import clientPromise from '@/lib/mongodb';
-import { Filter } from 'mongodb';
+import { RowDataPacket } from 'mysql2/promise';
+import { execute, query, SqlParam } from '@/lib/mysql';
+import { getAuthUserFromRequest } from '@/lib/auth';
+import { Assessment, LeadershipStyle } from '@/models/Assessment';
 
-export interface Assessment {
+interface AssessmentRow extends RowDataPacket {
+  id: number;
   nik: string;
   nama: string;
   unit_kerja: string;
-  jawaban: { questionId: number; answer: 'A' | 'B' | 'C' | 'D' }[];
-  result: {
-    telling: number;
-    selling: number;
-    participating: number;
-    delegating: number;
-    dominantStyle: string;
-  };
-  leadership_style: 'Telling' | 'Selling' | 'Participating' | 'Delegating';
+  jawaban: string | unknown[];
+  telling_score: number;
+  selling_score: number;
+  participating_score: number;
+  delegating_score: number;
+  dominant_style: string;
+  leadership_style: LeadershipStyle;
+  notes: string | null;
   created_at: Date;
+}
+
+function mapAssessmentRow(row: AssessmentRow): Assessment {
+  let parsedJawaban: unknown[] = [];
+  if (typeof row.jawaban === 'string') {
+    try {
+      parsedJawaban = JSON.parse(row.jawaban);
+    } catch {
+      parsedJawaban = [];
+    }
+  } else if (Array.isArray(row.jawaban)) {
+    parsedJawaban = row.jawaban;
+  }
+
+  return {
+    id: row.id,
+    nik: row.nik,
+    nama: row.nama,
+    unit_kerja: row.unit_kerja,
+    jawaban: parsedJawaban as Assessment['jawaban'],
+    result: {
+      telling: row.telling_score,
+      selling: row.selling_score,
+      participating: row.participating_score,
+      delegating: row.delegating_score,
+      dominantStyle: row.dominant_style,
+    },
+    leadership_style: row.leadership_style,
+    notes: row.notes,
+    created_at: row.created_at,
+  };
 }
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   try {
-    const client = await clientPromise;
-    const db = client.db('situational_leadership');
-    const collection = db.collection<Assessment>('assessments');
+    const authUser = getAuthUserFromRequest(req);
 
     switch (req.method) {
       case 'GET': {
-        const { nik, style, startDate, endDate } = req.query;
-        const query: Filter<Assessment> = {};
-
-        if (nik && typeof nik === 'string') query.nik = nik;
-        if (style && typeof style === 'string')
-          query.leadership_style = style as Assessment['leadership_style'];
-
-        if (startDate || endDate) {
-          query.created_at = {};
-          if (startDate && typeof startDate === 'string')
-            query.created_at.$gte = new Date(startDate);
-          if (endDate && typeof endDate === 'string') query.created_at.$lte = new Date(endDate);
-
-          if (Object.keys(query.created_at).length === 0) delete query.created_at;
+        if (!authUser) {
+          return res.status(401).json({ error: 'Unauthorized' });
         }
 
-        const assessments = await collection.find(query).sort({ created_at: -1 }).toArray();
-        return res.status(200).json(assessments);
+        const { nik, style, unit_kerja, search, startDate, endDate } = req.query;
+        const conditions: string[] = [];
+        const params: SqlParam[] = [];
+
+        // Non-admin users can only view their own assessments
+        if (authUser.role !== 'admin') {
+          conditions.push('nik = ?');
+          params.push(authUser.nik);
+        } else if (nik && typeof nik === 'string' && nik.trim()) {
+          conditions.push('nik LIKE ?');
+          params.push(`%${nik.trim()}%`);
+        }
+
+        if (style && typeof style === 'string' && style.trim()) {
+          conditions.push('leadership_style = ?');
+          params.push(style.trim());
+        }
+
+        if (unit_kerja && typeof unit_kerja === 'string' && unit_kerja.trim()) {
+          conditions.push('unit_kerja = ?');
+          params.push(unit_kerja.trim());
+        }
+
+        if (search && typeof search === 'string' && search.trim()) {
+          const term = `%${search.trim()}%`;
+          conditions.push('(nik LIKE ? OR nama LIKE ? OR unit_kerja LIKE ?)');
+          params.push(term, term, term);
+        }
+
+        if (startDate && typeof startDate === 'string') {
+          conditions.push('DATE(created_at) >= ?');
+          params.push(startDate);
+        }
+
+        if (endDate && typeof endDate === 'string') {
+          conditions.push('DATE(created_at) <= ?');
+          params.push(endDate);
+        }
+
+        const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+        const rows = await query<AssessmentRow[]>(
+          `SELECT id, nik, nama, unit_kerja, jawaban, telling_score, selling_score, participating_score, delegating_score, dominant_style, leadership_style, notes, created_at
+           FROM assessments
+           ${whereClause}
+           ORDER BY created_at DESC`,
+          params
+        );
+
+        return res.status(200).json(rows.map(mapAssessmentRow));
       }
 
       case 'POST': {
         const body = req.body as Partial<Assessment>;
-        // Validasi dasar
+
         if (!body.nik || !body.nama) {
-          console.log('Missing required fields:', { nik: !body.nik, nama: !body.nama });
           return res.status(400).json({ error: 'NIK dan nama harus diisi' });
         }
 
-        // Validasi jawaban
         if (!Array.isArray(body.jawaban) || body.jawaban.length === 0) {
-          console.log('Invalid jawaban:', body.jawaban);
           return res.status(400).json({ error: 'Jawaban tidak valid' });
         }
 
-        // Validasi result
         if (
           !body.result ||
           typeof body.result.telling !== 'number' ||
@@ -68,38 +130,84 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
           typeof body.result.participating !== 'number' ||
           typeof body.result.delegating !== 'number'
         ) {
-          console.log('Invalid result:', body.result);
           return res.status(400).json({ error: 'Data hasil tidak valid' });
         }
 
-        // Validasi leadership style
         if (
           !body.leadership_style ||
           !['Telling', 'Selling', 'Participating', 'Delegating'].includes(body.leadership_style)
         ) {
-          console.log('Invalid leadership style:', body.leadership_style);
           return res.status(400).json({ error: 'Gaya kepemimpinan tidak valid' });
         }
 
-        const assessment: Assessment = {
+        const dominantStyle = body.result.dominantStyle || body.leadership_style;
+        const unitKerja = body.unit_kerja || authUser?.unit_kerja || '';
+
+        const insertResult = await execute(
+          `INSERT INTO assessments (
+            nik, nama, unit_kerja, jawaban,
+            telling_score, selling_score, participating_score, delegating_score,
+            dominant_style, leadership_style, notes
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            body.nik,
+            body.nama,
+            unitKerja,
+            JSON.stringify(body.jawaban),
+            body.result.telling,
+            body.result.selling,
+            body.result.participating,
+            body.result.delegating,
+            dominantStyle,
+            body.leadership_style,
+            body.notes || null,
+          ]
+        );
+
+        // Create notification for admin & user
+        try {
+          await execute(
+            `INSERT INTO notifications (user_nik, target_role, title, message, type)
+             VALUES (?, ?, ?, ?, ?)`,
+            [
+              null,
+              'admin',
+              'Assessment Baru Masuk',
+              `${body.nama} (${body.nik}) telah menyelesaikan assessment dengan gaya dominan ${body.leadership_style}.`,
+              'success',
+            ]
+          );
+          await execute(
+            `INSERT INTO notifications (user_nik, target_role, title, message, type)
+             VALUES (?, ?, ?, ?, ?)`,
+            [
+              body.nik,
+              'user',
+              'Hasil Assessment Tersimpan',
+              `Assessment Situational Leadership Anda telah selesai. Gaya dominan Anda: ${body.leadership_style}.`,
+              'info',
+            ]
+          );
+        } catch (notifErr) {
+          console.warn('Failed to insert notification:', notifErr);
+        }
+
+        return res.status(201).json({
+          id: insertResult.insertId,
           nik: body.nik,
           nama: body.nama,
-          unit_kerja: body.unit_kerja || '',
+          unit_kerja: unitKerja,
           jawaban: body.jawaban,
           result: {
             telling: body.result.telling,
             selling: body.result.selling,
             participating: body.result.participating,
             delegating: body.result.delegating,
-            dominantStyle: body.result.dominantStyle || body.leadership_style,
+            dominantStyle,
           },
           leadership_style: body.leadership_style,
           created_at: new Date(),
-        };
-
-        console.log('Processed assessment data:', assessment);
-        const result = await collection.insertOne(assessment);
-        return res.status(201).json({ id: result.insertedId, ...assessment });
+        });
       }
 
       default:
@@ -107,7 +215,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
         return res.status(405).json({ error: `Method ${req.method} Not Allowed` });
     }
   } catch (error) {
-    console.error('Database error:', error);
+    console.error('Database error in /api/assessments:', error);
     return res.status(500).json({ error: 'Internal Server Error' });
   }
 }
